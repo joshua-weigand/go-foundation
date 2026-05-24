@@ -28,7 +28,8 @@ func captureStdout(t *testing.T, logFunc func()) string {
 		var buf strings.Builder
 		scanner := bufio.NewScanner(r)
 		for scanner.Scan() {
-			buf.WriteString(scanner.Text() + "\n")
+			buf.WriteString(scanner.Text())
+			buf.WriteByte('\n')
 		}
 		// Handle any potential scanning errors before transmitting results
 		if err := scanner.Err(); err != nil {
