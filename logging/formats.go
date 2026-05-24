@@ -5,93 +5,161 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"sync"
 	"time"
 )
 
+// bufPool recycles byte slices to achieve zero allocations on hot log paths.
+var bufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 1024)
+		return &b
+	},
+}
+
 // ==============================================================================
-// 1. MACHINE HANDLER
+// 1. JSON HANDLER
 // ==============================================================================
 
-type MachineHandler struct {
+type JSONHandler struct {
 	next slog.Handler
 }
 
-func NewMachineHandler(opts *slog.HandlerOptions) *MachineHandler {
+func NewJSONHandler(out io.Writer, opts *slog.HandlerOptions) *JSONHandler {
 	if opts == nil {
 		opts = &slog.HandlerOptions{}
 	}
 	opts.AddSource = true
-	return &MachineHandler{next: slog.NewJSONHandler(os.Stdout, opts)}
+	return &JSONHandler{next: slog.NewJSONHandler(out, opts)}
 }
 
-func (m *MachineHandler) Enabled(ctx context.Context, lvl slog.Level) bool {
-	return m.next.Enabled(ctx, lvl)
+func (j *JSONHandler) Enabled(ctx context.Context, lvl slog.Level) bool {
+	return j.next.Enabled(ctx, lvl)
 }
 
-func (m *MachineHandler) Handle(ctx context.Context, r slog.Record) error {
-	return m.next.Handle(ctx, r)
+func (j *JSONHandler) Handle(ctx context.Context, r slog.Record) error {
+	return j.next.Handle(ctx, r)
 }
 
-func (m *MachineHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &MachineHandler{next: m.next.WithAttrs(attrs)}
+func (j *JSONHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &JSONHandler{next: j.next.WithAttrs(attrs)}
 }
 
-func (m *MachineHandler) WithGroup(name string) slog.Handler {
-	return &MachineHandler{next: m.next.WithGroup(name)}
+func (j *JSONHandler) WithGroup(name string) slog.Handler {
+	return &JSONHandler{next: j.next.WithGroup(name)}
 }
 
 // ==============================================================================
-// 2. HUMAN HANDLER
+// 2. TEXT HANDLER
 // ==============================================================================
 
-type HumanHandler struct {
-	mu    *sync.Mutex
-	out   io.Writer
-	opts  slog.HandlerOptions
-	attrs []slog.Attr
+type TextHandler struct {
+	mu             *sync.Mutex
+	out            io.Writer
+	opts           slog.HandlerOptions
+	groupPrefix    string
+	preformattedWg []byte
 }
 
-func NewHumanHandler(out io.Writer, opts *slog.HandlerOptions) *HumanHandler {
+func NewTextHandler(out io.Writer, opts *slog.HandlerOptions) *TextHandler {
 	if opts == nil {
 		opts = &slog.HandlerOptions{}
 	}
-	return &HumanHandler{mu: &sync.Mutex{}, out: out, opts: *opts}
+	return &TextHandler{mu: &sync.Mutex{}, out: out, opts: *opts}
 }
 
-func (h *HumanHandler) Enabled(_ context.Context, level slog.Level) bool {
+func (t *TextHandler) Enabled(_ context.Context, level slog.Level) bool {
 	minLevel := slog.LevelInfo
-	if h.opts.Level != nil {
-		minLevel = h.opts.Level.Level()
+	if t.opts.Level != nil {
+		minLevel = t.opts.Level.Level()
 	}
 	return level >= minLevel
 }
 
-func (h *HumanHandler) Handle(ctx context.Context, r slog.Record) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (t *TextHandler) Handle(ctx context.Context, r slog.Record) error {
+	bufPtr := bufPool.Get().(*[]byte)
+	buf := (*bufPtr)[:0]
+	defer func() {
+		// Guard against abnormal memory leak/high-watermark bloat
+		if cap(buf) <= 4096 {
+			*bufPtr = buf
+			bufPool.Put(bufPtr)
+		}
+	}()
 
 	timeStr := r.Time.Format(time.RFC3339)
 	if r.Time.IsZero() {
 		timeStr = time.Now().Format(time.RFC3339)
 	}
 
-	buf := fmt.Sprintf("[%s] %s: %s", timeStr, r.Level.String(), r.Message)
+	buf = append(buf, '[')
+	buf = append(buf, timeStr...)
+	buf = append(buf, "] "...)
+	buf = append(buf, r.Level.String()...)
+	buf = append(buf, ": "...)
+	buf = append(buf, r.Message...)
+
+	if len(t.preformattedWg) > 0 {
+		buf = append(buf, t.preformattedWg...)
+	}
+
 	r.Attrs(func(a slog.Attr) bool {
-		buf += fmt.Sprintf(" | %s=%v", a.Key, a.Value.Any())
+		buf = append(buf, " | "...)
+		if t.groupPrefix != "" {
+			buf = append(buf, t.groupPrefix...)
+		}
+		buf = append(buf, a.Key...)
+		buf = append(buf, '=')
+		buf = append(buf, fmt.Sprint(a.Value.Any())...)
 		return true
 	})
-	buf += "\n"
+	buf = append(buf, '\n')
 
-	_, err := io.WriteString(h.out, buf)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, err := t.out.Write(buf)
 	return err
 }
 
-func (h *HumanHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &HumanHandler{mu: h.mu, out: h.out, opts: h.opts, attrs: append(h.attrs, attrs...)}
+func (t *TextHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	if len(attrs) == 0 {
+		return t
+	}
+
+	cloned := &TextHandler{
+		mu:          t.mu,
+		out:         t.out,
+		opts:        t.opts,
+		groupPrefix: t.groupPrefix,
+	}
+
+	// Create completely isolated backing slice allocations to prevent multi-thread data races
+	cloned.preformattedWg = make([]byte, len(t.preformattedWg), len(t.preformattedWg)+128)
+	copy(cloned.preformattedWg, t.preformattedWg)
+
+	for _, a := range attrs {
+		cloned.preformattedWg = append(cloned.preformattedWg, " | "...)
+		if t.groupPrefix != "" {
+			cloned.preformattedWg = append(cloned.preformattedWg, t.groupPrefix...)
+		}
+		cloned.preformattedWg = append(cloned.preformattedWg, a.Key...)
+		cloned.preformattedWg = append(cloned.preformattedWg, '=')
+		cloned.preformattedWg = append(cloned.preformattedWg, fmt.Sprint(a.Value.Any())...)
+	}
+	return cloned
 }
 
-func (h *HumanHandler) WithGroup(name string) slog.Handler {
-	return h
+func (t *TextHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return t
+	}
+	cloned := &TextHandler{
+		mu:             t.mu,
+		out:            t.out,
+		opts:           t.opts,
+		groupPrefix:    t.groupPrefix + name + ".",
+		preformattedWg: make([]byte, len(t.preformattedWg)),
+	}
+	copy(cloned.preformattedWg, t.preformattedWg)
+	return cloned
 }
