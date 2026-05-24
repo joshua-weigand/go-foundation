@@ -1,0 +1,9 @@
+# Go Workspace files (local dev only)
+go.work
+go.work.sum
+
+# Compiled binaries and test artifacts
+bin/
+*.test
+*.out
+.DS_Store
